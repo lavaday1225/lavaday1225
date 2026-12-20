@@ -137,6 +137,24 @@ push 憑證與 agent 執行權限分離；若不需要 agent 推送，就不要�
 - **輸出品質**：免費模型約每 3 個任務可能出錯 1 次，產出需獨立驗證，不可直接信任。
 - **憑證管理**：push 憑證不提供給 agent，避免自動化流程誤推送或外洩權限。
 
+## 不自動睡眠（Windows）
+
+```powershell
+powercfg /setacvalueindex scheme_current sub_sleep standby-timeout-ac 0
+powercfg /setdcvalueindex scheme_current sub_sleep standby-timeout-dc 0
+powercfg /setacvalueindex scheme_current sub_sleep hibernate-timeout-ac 0
+powercfg /setactive scheme_current
+```
+
+睡眠會凍結整台機器，SSH/tailnet/agent 連線會全部中斷；插電時設為不睡眠，把本機當小伺服器用。
+
+## 踩坑紀錄
+
+- **WSL 卡死**：先重啟 `LxssManager`（`Restart-Service LxssManager`），仍異常就重開機。
+- **portproxy 重開後失效**：Windows `portproxy` 在重開機或 WSL2 IP 變動後容易壞，改為 WSL2 內直接安裝 Tailscale 直連。
+- **sshd 沒自動起來**：需執行 `sudo systemctl enable --now ssh`，確保開機後 SSH 可用。
+- **agent pane 找不到工具**：pane 的 PATH 可能沒載入 mise，先 `export PATH="$HOME/.local/share/mise/shims:$PATH"`（或初始化 mise）再執行 agent。
+
 ## 日常流程
 
 Muse 收到指令後，經 tailnet SSH 進入 WSL2，由 `herdr` 切到指定 pane 驅動 coding agent 執行任務；人再檢查結果與決定是否提交推送。
