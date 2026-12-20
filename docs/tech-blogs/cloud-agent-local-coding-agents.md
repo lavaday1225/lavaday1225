@@ -1,6 +1,6 @@
 # 讓雲端 AI Agent 操作自己電腦上的 Coding Agent
 
-![Muse 雲端 agent 操控本機 coding agent 架構](/images/muse-agent-architecture.svg)
+![](/images/muse-agent-architecture.svg)
 
 ## 問題
 
@@ -34,75 +34,76 @@ Muse（雲端 VM）
 # 安裝 opencode（依官方安裝方式）
 curl -fsSL https://opencode.ai/install | bash
 
-# 安裝 agy / herdr（依實際套件來源替換）
-# 例：npm/pip/binary release，以下為佔位示意
-npm install -g <AGY_PACKAGE>
-npm install -g <HERDR_PACKAGE>
+# 安裝 agy / herdr（依實際套件來源替換為對應指令）
+# 例：npm install -g <AGY_PACKAGE>
+# 例：npm install -g <HERDR_PACKAGE>
 ```
 
 ### 2. 建立專用帳號與 projects 目錄權限
 
-建立低權限專用帳號，並讓該帳號只能在共用 projects 目錄內協作寫入。
+建立低權限專用帳號與共用目錄，限制 agent 只能在 projects 目錄內寫入。
 
 ```bash
-sudo apt update
-sudo apt install -y openssh-server
-
-sudo adduser <AGENT_USER>                  # 建立專用帳號（不給 sudo）
-sudo groupadd projects                       # 建立共用群組
-sudo usermod -aG projects <AGENT_USER>       # 將專用帳號加入群組
-
+sudo apt install -y openssh-server        # 安裝 SSH server
+sudo adduser <AGENT_USER>                 # 建立專用帳號（不加入 sudo）
+sudo groupadd projects                    # 建立共用群組
+sudo usermod -aG projects <AGENT_USER>    # 把專用帳號加入 projects 群組
 sudo mkdir -p /home/<AGENT_USER>/projects
-sudo chown -R <AGENT_USER>:projects /home/<AGENT_USER>/projects
-sudo chmod -R g+rwX /home/<AGENT_USER>/projects  # 群組可讀寫，目錄可進入
-sudo chmod g+s /home/<AGENT_USER>/projects        # 新檔案繼承 projects 群組
+sudo chown -R <OWNER_USER>:projects /home/<AGENT_USER>/projects
+sudo chmod -R g+rwX /home/<AGENT_USER>/projects  # 群組可讀寫/可進入
+sudo chmod g+s /home/<AGENT_USER>/projects       # 新檔案繼承 projects 群組（setgid）
 ```
 
 ### 3. 限制 SSH 僅允許金鑰登入
 
-用獨立設定檔收斂 SSH 規則，只開放指定帳號金鑰登入。
+用獨立設定檔只允許指定帳號以金鑰登入，並套用設定。
 
 ```bash
+# /etc/ssh/sshd_config.d/muse.conf
 sudo tee /etc/ssh/sshd_config.d/muse.conf >/dev/null <<'EOF'
 PasswordAuthentication no
 PubkeyAuthentication yes
 AllowUsers <AGENT_USER>
 EOF
 
-sudo systemctl restart ssh
+sudo systemctl restart ssh                # 重新載入 SSH 設定
 ```
 
 ### 4. 產生 SSH 金鑰並安裝公鑰
 
-在雲端 VM 產生專用金鑰，將公鑰寫入目標帳號的 `authorized_keys`。
+在雲端 VM 產生專用金鑰，將公鑰寫入目標帳號並修正權限。
 
 ```bash
 # 在雲端 VM 執行：產生專用金鑰
 ssh-keygen -t ed25519 -f ~/.ssh/<KEY_NAME> -C "<KEY_COMMENT>"
 
-# 將公鑰安裝到 WSL2 目標帳號（在可連線時執行）
-ssh-copy-id -i ~/.ssh/<KEY_NAME>.pub <AGENT_USER>@<WINDOWS_TAILSCALE_IP>
+# 在 WSL2 目標帳號執行：建立 .ssh 並寫入公鑰
+mkdir -p /home/<AGENT_USER>/.ssh
+echo "<PASTE_PUBLIC_KEY_CONTENT>" >> /home/<AGENT_USER>/.ssh/authorized_keys
 
-# 在 WSL2 目標帳號確認權限（必要時修正）
-chmod 700 ~/.ssh
-chmod 600 ~/.ssh/authorized_keys
+# 在 WSL2 目標帳號執行：設定權限
+chmod 700 /home/<AGENT_USER>/.ssh
+chmod 600 /home/<AGENT_USER>/.ssh/authorized_keys
 ```
 
 ### 5. 建立 Tailscale 連線
 
-兩端都加入同一個 tailnet，並在管理介面核准節點。
+兩端加入同一個 tailnet，並在管理介面批准節點。
 
 ```bash
-# 兩端（雲端 VM / Windows 主機）各自執行
+# 雲端 VM：加入 tailnet
+sudo tailscale up --hostname=<VM_HOSTNAME>
+
+# Windows 主機：加入 tailnet
 tailscale up
 
-# 確認對端節點已出現且可達
+# 確認對端節點已出現（並在管理介面批准兩端節點）
 tailscale status
 ```
 
 ### 6. 設定 Windows portproxy 與防火牆
 
-把 Windows 的 tailnet 入口轉送到 WSL2，並只允許雲端 VM 的 tailnet IP 連入。
+將 Windows tailnet 入口轉送到 WSL2，防火牆只放行雲端 VM 的 tailnet IP。
 
 ```powershell
 # Windows PowerShell（系統管理員）：轉送 SSH 到 WSL2
@@ -112,7 +113,7 @@ netsh interface portproxy add v4tov4 `
 
 netsh interface portproxy show v4tov4
 
-# 防火牆只放行來自雲端 VM 的連線
+# 防火牆只放行來自雲端 VM tailnet IP 的 22 埠
 New-NetFirewallRule -DisplayName "SSH from Muse VM" `
   -Direction Inbound -Action Allow -Protocol TCP `
   -LocalPort 22 -RemoteAddress <CLOUD_VM_TAILSCALE_IP>
@@ -120,7 +121,7 @@ New-NetFirewallRule -DisplayName "SSH from Muse VM" `
 
 ### 7. 驗證 SSH 登入
 
-從雲端 VM 實際登入，確認身分與權限符合預期。
+從雲端 VM 經 tailnet SSH 登入，確認實際登入身分。
 
 ```bash
 ssh -i ~/.ssh/<KEY_NAME> <AGENT_USER>@<WINDOWS_TAILSCALE_IP> "whoami"
@@ -129,36 +130,29 @@ ssh -i ~/.ssh/<KEY_NAME> <AGENT_USER>@<WINDOWS_TAILSCALE_IP> "whoami"
 
 ### 8. 用 herdr 啟動與派工
 
-啟動 herdr 服務後建立 workspace/agent，再送出任務並讀取輸出。
+啟動 herdr，建立 workspace/agent，送出任務並查看輸出。
 
 ```bash
-# 啟動 herdr server
-herdr server start
-
-# 建立 workspace 並啟動 agent
+herdr server start                                                    # 啟動 herdr server
 herdr workspace create <WORKSPACE_NAME> --cwd /home/<AGENT_USER>/projects/<REPO_NAME>
 herdr agent start --workspace <WORKSPACE_NAME> --name <AGENT_NAME> --cmd "opencode"
-
-# 派工、讀取輸出、查看狀態
 herdr prompt --workspace <WORKSPACE_NAME> --agent <AGENT_NAME> "<TASK_PROMPT>"
-herdr read --workspace <WORKSPACE_NAME> --agent <AGENT_NAME>
-herdr list
+herdr read --workspace <WORKSPACE_NAME> --agent <AGENT_NAME>         # 讀取 agent 輸出
+herdr list                                                            # 列出 workspace/agent
 ```
 
 ### 9. 本機旁觀 agent 執行
 
-需要人工觀察時，以同一個專用帳號 attach 到 herdr session，結束旁觀用 `Ctrl+B d`。
+需要人工觀察時，以專用帳號 attach 到 herdr session；離開旁觀用 `Ctrl+B d`。
 
 ```bash
-# 在 WSL2 本機以專用帳號進入 herdr 畫面旁觀
-sudo -u <AGENT_USER> herdr attach --workspace <WORKSPACE_NAME>
-
+sudo -u <AGENT_USER> herdr attach --workspace <WORKSPACE_NAME>  # 以專用帳號旁觀
 # 離開旁觀（不關閉 session）：Ctrl+B d
 ```
 
 ### 10. 設定 deploy key（只給需要推送的 repo）
 
-為單一 repo 產生 deploy key 並授權寫入，避免把個人帳號憑證交給 agent。
+為單一 repo 產生 deploy key 並授權寫入，避免提供個人帳號憑證。
 
 ```bash
 # 產生 repo 專用 deploy key
