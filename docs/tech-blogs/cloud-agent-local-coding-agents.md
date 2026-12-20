@@ -1,167 +1,134 @@
 # 讓雲端 AI Agent 操作自己電腦上的 Coding Agent
 
-![](/images/muse-agent-architecture.svg)
+![Muse 透過 Tailscale SSH 控制本機 coding agent 的架構圖](/images/muse-agent-architecture.svg)
 
 ## 問題
 
 Muse（Windows App）的 computer use 功能會封鎖終端機類應用程式，無法直接操作 terminal，因此雲端 agent 不能直接在本機啟動或控制 CLI 型 coding agent。
 
-## 解法架構
+## 解法
 
-```text
-Muse（雲端 VM）
-  → Tailscale tailnet（WireGuard 私人加密網路，不開公開 port）
-  → Windows portproxy
-  → WSL2 Ubuntu SSH（專用帳號、無 sudo、金鑰登入、僅可寫入 projects 目錄）
-  → herdr（管理 pane）
-  → agy / opencode / Codex
-```
-
-- **Muse（雲端 VM）**：負責高層指令與操作編排。
-- **Tailscale tailnet**：提供雲端 VM 與本機之間的私網通道，不暴露公開連接埠。
-- **Windows portproxy**：將外部進入的連線轉送到 WSL2。
-- **WSL2 Ubuntu SSH**：實際執行環境；以專用帳號登入，停用密碼與 sudo，限制寫入範圍。
-- **herdr**：管理終端 pane，讓 agent 可切換與監看不同工作視窗。
-- **agy / opencode / Codex**：實際執行程式修改與開發任務的 coding agent。
+用 Tailscale 把雲端 VM 與本機 WSL2 接到同一個 tailnet，再讓雲端 agent 透過 SSH 登入 WSL2 的專用低權限帳號，由 `herdr` 管理終端 pane，驅動本機的 `agy` / `opencode` / Codex 等 coding agent。SSH 只走 tailnet 私網，不對外開公開 port。
 
 ## 設定步驟
 
-### 1. 安裝 opencode / agy / herdr
-
-在 WSL2 安裝後續要由 agent 使用的 CLI 工具。
+### 1. 安裝 coding agent 與 herdr
 
 ```bash
 # 安裝 opencode（依官方安裝方式）
 curl -fsSL https://opencode.ai/install | bash
 
 # 安裝 agy / herdr（依實際套件來源替換為對應指令）
-# 例：npm install -g <AGY_PACKAGE>
-# 例：npm install -g <HERDR_PACKAGE>
+# npm install -g <AGY_PACKAGE>
+# npm install -g <HERDR_PACKAGE>
 ```
 
-### 2. 建立專用帳號與 projects 目錄權限
+在 WSL2 安裝要被遠端驅動的 coding agent 與 `herdr`，後續由 `herdr` 負責送指令與切換 pane。
 
-建立低權限專用帳號與共用目錄，限制 agent 只能在 projects 目錄內寫入。
+### 2. 安裝 OpenSSH 並建立專用帳號
 
 ```bash
-sudo apt install -y openssh-server        # 安裝 SSH server
-sudo adduser <AGENT_USER>                 # 建立專用帳號（不加入 sudo）
-sudo groupadd projects                    # 建立共用群組
-sudo usermod -aG projects <AGENT_USER>    # 把專用帳號加入 projects 群組
+sudo apt update
+sudo apt install -y openssh-server
+
+sudo adduser <AGENT_USER>                  # 建立專用帳號（不給 sudo）
+sudo groupadd projects
+sudo usermod -aG projects <AGENT_USER>
 sudo mkdir -p /home/<AGENT_USER>/projects
 sudo chown -R <OWNER_USER>:projects /home/<AGENT_USER>/projects
-sudo chmod -R g+rwX /home/<AGENT_USER>/projects  # 群組可讀寫/可進入
-sudo chmod g+s /home/<AGENT_USER>/projects       # 新檔案繼承 projects 群組（setgid）
+sudo chmod -R g+rwX /home/<AGENT_USER>/projects
+sudo chmod g+s /home/<AGENT_USER>/projects
 ```
 
-### 3. 限制 SSH 僅允許金鑰登入
+安裝 SSH server 並建立不具 sudo 的專用帳號，把可寫範圍限制在 `projects` 目錄。
 
-用獨立設定檔只允許指定帳號以金鑰登入，並套用設定。
+### 3. 限制 sshd（停用密碼 / root，限定使用者）
 
 ```bash
-# /etc/ssh/sshd_config.d/muse.conf
-sudo tee /etc/ssh/sshd_config.d/muse.conf >/dev/null <<'EOF'
+sudo tee /etc/ssh/sshd_config.d/agent.conf >/dev/null <<'EOF'
 PasswordAuthentication no
 PubkeyAuthentication yes
+PermitRootLogin no
 AllowUsers <AGENT_USER>
 EOF
 
-sudo systemctl restart ssh                # 重新載入 SSH 設定
+sudo sshd -t
+sudo systemctl restart ssh
 ```
 
-### 4. 產生 SSH 金鑰並安裝公鑰
+只允許金鑰登入、禁止 root、限制可登入帳號，縮小 SSH 暴露面。
 
-在雲端 VM 產生專用金鑰，將公鑰寫入目標帳號並修正權限。
+### 4. 設定 SSH 金鑰
 
 ```bash
-# 在雲端 VM 執行：產生專用金鑰
+# 在雲端 VM / 控制端產生專用金鑰
 ssh-keygen -t ed25519 -f ~/.ssh/<KEY_NAME> -C "<KEY_COMMENT>"
 
-# 在 WSL2 目標帳號執行：建立 .ssh 並寫入公鑰
-mkdir -p /home/<AGENT_USER>/.ssh
-echo "<PASTE_PUBLIC_KEY_CONTENT>" >> /home/<AGENT_USER>/.ssh/authorized_keys
-
-# 在 WSL2 目標帳號執行：設定權限
-chmod 700 /home/<AGENT_USER>/.ssh
-chmod 600 /home/<AGENT_USER>/.ssh/authorized_keys
+# 將公鑰安裝到 WSL2 專用帳號
+ssh-copy-id -i ~/.ssh/<KEY_NAME>.pub <AGENT_USER>@<WSL_TAILSCALE_IP>
 ```
 
-### 5. 建立 Tailscale 連線
+用專用金鑰做驗證，不使用密碼；私鑰只留在控制端。
 
-兩端加入同一個 tailnet，並在管理介面批准節點。
+### 5. 兩端加入 Tailscale tailnet
 
 ```bash
-# 雲端 VM：加入 tailnet
-sudo tailscale up --hostname=<VM_HOSTNAME>
-
-# Windows 主機：加入 tailnet
+# 雲端 VM 與本機 WSL2 各自執行
 tailscale up
-
-# 確認對端節點已出現（並在管理介面批准兩端節點）
 tailscale status
+tailscale ip -4
 ```
 
-### 6. 設定 Windows portproxy 與防火牆
+讓兩端加入同一個 tailnet，取得私網位址（通常為 `100.x.y.z`），不需開公開 port。
 
-將 Windows tailnet 入口轉送到 WSL2，防火牆只放行雲端 VM 的 tailnet IP。
-
-```powershell
-# Windows PowerShell（系統管理員）：轉送 SSH 到 WSL2
-netsh interface portproxy add v4tov4 `
-  listenaddress=<WINDOWS_TAILSCALE_IP> listenport=22 `
-  connectaddress=<WSL2_IP> connectport=22
-
-netsh interface portproxy show v4tov4
-
-# 防火牆只放行來自雲端 VM tailnet IP 的 22 埠
-New-NetFirewallRule -DisplayName "SSH from Muse VM" `
-  -Direction Inbound -Action Allow -Protocol TCP `
-  -LocalPort 22 -RemoteAddress <CLOUD_VM_TAILSCALE_IP>
-```
-
-### 7. 驗證 SSH 登入
-
-從雲端 VM 經 tailnet SSH 登入，確認實際登入身分。
+### 6. WSL2 內直接安裝 Tailscale 直連（取代 portproxy）
 
 ```bash
-ssh -i ~/.ssh/<KEY_NAME> <AGENT_USER>@<WINDOWS_TAILSCALE_IP> "whoami"
-# 預期輸出：<AGENT_USER>
+# 在 WSL2 內安裝並啟動 Tailscale，讓 WSL2 直接成為 tailnet 節點
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo systemctl enable --now ssh
 ```
 
-### 8. 用 herdr 啟動與派工
+建議讓 WSL2 自己加入 tailnet 直接接受 SSH，避免 Windows `portproxy` 轉送。`portproxy` 在重開機或 WSL2 IP 變動後容易失效，需要手動重設，不適合作為穩定入口。
 
-啟動 herdr，建立 workspace/agent，送出任務並查看輸出。
+### 7. 從控制端驗證 SSH 連線
 
 ```bash
-herdr server start                                                    # 啟動 herdr server
-herdr workspace create <WORKSPACE_NAME> --cwd /home/<AGENT_USER>/projects/<REPO_NAME>
-herdr agent start --workspace <WORKSPACE_NAME> --name <AGENT_NAME> --cmd "opencode"
-herdr prompt --workspace <WORKSPACE_NAME> --agent <AGENT_NAME> "<TASK_PROMPT>"
-herdr read --workspace <WORKSPACE_NAME> --agent <AGENT_NAME>         # 讀取 agent 輸出
-herdr list                                                            # 列出 workspace/agent
+ssh -i ~/.ssh/<KEY_NAME> <AGENT_USER>@<WSL_TAILSCALE_IP> "whoami && hostname"
 ```
 
-### 9. 本機旁觀 agent 執行
+先用最小指令確認 tailnet 與 SSH 金鑰鏈路正常，再交給 agent 使用。
 
-需要人工觀察時，以專用帳號 attach 到 herdr session；離開旁觀用 `Ctrl+B d`。
+### 8. 用 herdr 派工給 coding agent
 
 ```bash
-sudo -u <AGENT_USER> herdr attach --workspace <WORKSPACE_NAME>  # 以專用帳號旁觀
-# 離開旁觀（不關閉 session）：Ctrl+B d
+herdr list
+herdr send --pane <PANE_NAME> -- "opencode run '<TASK_PROMPT>'"
 ```
 
-### 10. 設定 deploy key（只給需要推送的 repo）
+透過 `herdr` 指定目標 pane，把任務文字送進已在該 pane 執行的 coding agent。
 
-為單一 repo 產生 deploy key 並授權寫入，避免提供個人帳號憑證。
+### 9. 旁觀執行狀態
 
 ```bash
-# 產生 repo 專用 deploy key
-ssh-keygen -t ed25519 -f ~/.ssh/<DEPLOY_KEY_NAME> -C "deploy-key:<REPO_NAME>"
-
-# 將公鑰加到 GitHub repo（允許寫入）
-gh repo deploy-key add ~/.ssh/<DEPLOY_KEY_NAME>.pub \
-  --repo <OWNER>/<REPO_NAME> --title "<DEPLOY_KEY_TITLE>" --allow-write
+herdr capture --pane <PANE_NAME>
+# 或直接 attach 到對應終端觀察
 ```
+
+人類可隨時查看 pane 輸出，確認 agent 正在做什麼、是否卡住或偏離任務。
+
+### 10. 設定 deploy key（只給指定 repo）
+
+```bash
+# 在本機產生僅供該 repo 使用的 deploy key
+ssh-keygen -t ed25519 -f ~/.ssh/<REPO>_deploy_key -C "deploy-key"
+
+# 將 .pub 內容加到 GitHub repo 的 Deploy keys（不需推送就不要勾選寫入權限）
+cat ~/.ssh/<REPO>_deploy_key.pub
+```
+
+push 憑證與 agent 執行權限分離；若不需要 agent 推送，就不要給寫入權限或不要提供憑證。
 
 ## 使用風險
 
@@ -172,4 +139,4 @@ gh repo deploy-key add ~/.ssh/<DEPLOY_KEY_NAME>.pub \
 
 ## 日常流程
 
-Muse 收到指令後，經 tailnet SSH 進入 WSL2，由 herdr 切到指定 pane 驅動 coding agent 執行任務，人再檢查結果與決定是否提交推送。
+Muse 收到指令後，經 tailnet SSH 進入 WSL2，由 `herdr` 切到指定 pane 驅動 coding agent 執行任務；人再檢查結果與決定是否提交推送。
