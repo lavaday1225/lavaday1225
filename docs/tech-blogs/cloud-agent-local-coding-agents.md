@@ -22,13 +22,41 @@ Muse（雲端 VM）
 - **herdr**：管理終端 pane，讓 agent 可切換與監看不同工作視窗。
 - **agy / opencode / Codex**：實際執行程式修改與開發任務的 coding agent。
 
+```powershell
+# Windows portproxy：把 tailnet IP 的 SSH 入口轉送到 WSL2
+netsh interface portproxy add v4tov4 `
+  listenaddress=<WINDOWS_TAILSCALE_IP> listenport=22 `
+  connectaddress=<WSL2_IP> connectport=22
+
+netsh interface portproxy show v4tov4
+```
+
 ## Tailnet 是什麼
 
 Tailnet 是 Tailscale 建立的私人網路，底層使用 WireGuard 加密。裝置加入同一個 tailnet 後，可用私有身分互連，不需要在路由器或防火牆上開放公開 port，降低暴露面。
 
+```bash
+# Tailscale：加入 tailnet 並確認節點可見
+tailscale up
+tailscale status
+```
+
 ## SSH 是什麼
 
 SSH（Secure Shell）是透過加密通道遠端登入與執行指令的協定。此架構使用金鑰驗證取代密碼，並搭配專用低權限帳號，讓雲端 agent 只能在限定範圍內操作本機開發環境。
+
+```ini
+# /etc/ssh/sshd_config（WSL2）
+PasswordAuthentication no
+PubkeyAuthentication yes
+PermitRootLogin no
+AllowUsers <AGENT_USER>
+```
+
+```bash
+# 從雲端 VM 經 tailnet 以金鑰登入專用帳號
+ssh -i ~/.ssh/<KEY_NAME> <AGENT_USER>@<WINDOWS_TAILSCALE_IP>
+```
 
 ## 使用風險
 
@@ -40,3 +68,9 @@ SSH（Secure Shell）是透過加密通道遠端登入與執行指令的協定�
 ## 日常流程
 
 Muse 收到指令後，經 tailnet SSH 進入 WSL2，由 herdr 切到指定 pane 驅動 coding agent 執行任務，人再檢查結果與決定是否提交推送。
+
+```bash
+# herdr：列出 pane 並把任務送給指定 coding agent
+herdr list
+herdr send --pane <PANE_NAME> -- "opencode run '<TASK_PROMPT>'"
+```
