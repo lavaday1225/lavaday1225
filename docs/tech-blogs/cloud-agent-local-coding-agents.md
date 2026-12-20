@@ -77,14 +77,13 @@ sudo systemctl restart ssh
 在雲端 VM 產生專用金鑰，將公鑰寫入目標帳號的 `authorized_keys`。
 
 ```bash
-# 在雲端 VM 執行：產生專用金鑰（不設定空密碼以外的密碼請自行評估）
+# 在雲端 VM 執行：產生專用金鑰
 ssh-keygen -t ed25519 -f ~/.ssh/<KEY_NAME> -C "<KEY_COMMENT>"
 
-# 將公鑰內容加入 WSL2 目標帳號
-mkdir -p ~/.ssh
-cat ~/.ssh/<KEY_NAME>.pub >> ~/.ssh/authorized_keys
+# 將公鑰安裝到 WSL2 目標帳號（在可連線時執行）
+ssh-copy-id -i ~/.ssh/<KEY_NAME>.pub <AGENT_USER>@<WINDOWS_TAILSCALE_IP>
 
-# 修正權限，避免 SSH 拒絕金鑰
+# 在 WSL2 目標帳號確認權限（必要時修正）
 chmod 700 ~/.ssh
 chmod 600 ~/.ssh/authorized_keys
 ```
